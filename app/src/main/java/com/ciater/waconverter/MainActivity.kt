@@ -87,6 +87,8 @@ class MainActivity : ComponentActivity() {
 
         root.addView(text("CebongConverter").apply { textSize = 22f })
         root.addView(text("Foto/video HEIC/HEVC -> 1080x1920, siap untuk status WhatsApp"))
+        val ver = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (e: Exception) { "?" }
+        root.addView(text("Versi $ver").apply { textSize = 12f })
 
         val pick = Button(this).apply {
             text = "Pilih foto / video"

@@ -2,6 +2,10 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+// Versi otomatis: naik setiap run GitHub Actions (lokal: nilai default)
+val runNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
+val shortSha = System.getenv("GITHUB_SHA")?.take(7)
+
 android {
     namespace = "com.ciater.waconverter"
     compileSdk = 34
@@ -9,8 +13,8 @@ android {
         applicationId = "com.ciater.waconverter"
         minSdk = 29
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 10 + runNumber
+        versionName = if (runNumber > 0) "1.1.$runNumber-$shortSha" else "1.1.0-local"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

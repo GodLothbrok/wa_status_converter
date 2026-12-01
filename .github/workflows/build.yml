@@ -18,5 +18,5 @@ jobs:
       - run: gradle assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: StatusKonverter-debug
+          name: CebongConverter-debug
           path: app/build/outputs/apk/debug/*.apk

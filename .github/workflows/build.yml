@@ -18,5 +18,5 @@ jobs:
       - run: gradle assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: CebongConverter-debug
+          name: CebongConverter-v${{ github.run_number }}
           path: app/build/outputs/apk/debug/*.apk

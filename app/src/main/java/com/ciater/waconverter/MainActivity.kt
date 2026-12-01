@@ -7,7 +7,9 @@ import android.graphics.Color
 import android.graphics.ColorSpace
 import android.graphics.ImageDecoder
 import android.graphics.Paint
+import android.graphics.RectF
 import android.media.MediaCodecInfo
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
@@ -16,6 +18,8 @@ import android.os.Looper
 import android.provider.MediaStore
 import android.text.InputType
 import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -30,6 +34,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.effect.Crop
 import androidx.media3.effect.FrameDropEffect
 import androidx.media3.effect.Presentation
 import androidx.media3.transformer.Composition
@@ -51,20 +56,23 @@ import kotlin.math.roundToInt
 private const val OUT_W = 1080
 private const val OUT_H = 1920
 private const val OUT_FPS = 30f
-private const val JPEG_QUALITY = 95
 private const val SHARPEN_AMOUNT = 0.5f
 
 class MainActivity : ComponentActivity() {
 
     private var picked: Uri? = null
     private var pickedMime: String = ""
+    private var hasPreview = false
     private lateinit var info: TextView
     private lateinit var log: TextView
+    private lateinit var cropHint: TextView
+    private lateinit var cropView: CropView
     private lateinit var bar: ProgressBar
     private lateinit var convertBtn: Button
     private lateinit var rbFill: RadioButton
     private lateinit var rbHevc: RadioButton
     private lateinit var bitrateInput: EditText
+    private lateinit var qualityInput: EditText
     private val ui = Handler(Looper.getMainLooper())
 
     private val picker = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
@@ -73,6 +81,7 @@ class MainActivity : ComponentActivity() {
             pickedMime = contentResolver.getType(uri) ?: ""
             info.text = "Dipilih: $pickedMime\n$uri"
             convertBtn.isEnabled = true
+            loadPreview(uri, pickedMime.startsWith("video/"))
         }
     }
 
@@ -90,28 +99,42 @@ class MainActivity : ComponentActivity() {
         val ver = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (e: Exception) { "?" }
         root.addView(text("Versi $ver").apply { textSize = 12f })
 
-        val pick = Button(this).apply {
-            text = "Pilih foto / video"
+        root.addView(Button(this).apply {
+            this.text = "Pilih foto / video"
             setOnClickListener {
                 picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
             }
-        }
-        root.addView(pick)
+        })
         info = text("Belum ada file dipilih")
         root.addView(info)
 
+        // --- Mode bingkai (RadioButton WAJIB punya id agar saling eksklusif) ---
         root.addView(text("Mode bingkai (sumber bukan 9:16):"))
         val frameGroup = RadioGroup(this)
-        rbFill = RadioButton(this).apply { this.text = "Isi penuh (crop tengah)"; isChecked = true }
-        val rbFit = RadioButton(this).apply { this.text = "Muat semua (bar hitam)" }
-        frameGroup.addView(rbFill); frameGroup.addView(rbFit)
+        rbFill = RadioButton(this).apply { id = View.generateViewId(); this.text = "Isi penuh (crop, bagian bisa dipilih)" }
+        val rbFit = RadioButton(this).apply { id = View.generateViewId(); this.text = "Muat semua (bar hitam)" }
+        frameGroup.addView(rbFill)
+        frameGroup.addView(rbFit)
+        frameGroup.check(rbFill.id)
         root.addView(frameGroup)
 
+        cropHint = text("Geser di atas gambar untuk memilih bagian yang diambil").apply {
+            textSize = 13f; visibility = View.GONE
+        }
+        root.addView(cropHint)
+        cropView = CropView(this).apply { visibility = View.GONE }
+        root.addView(cropView, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        frameGroup.setOnCheckedChangeListener { _, _ -> updateCropVisibility() }
+
+        // --- Codec ---
         root.addView(text("Codec video:"))
         val codecGroup = RadioGroup(this)
-        val rbH264 = RadioButton(this).apply { this.text = "H.264 (paling kompatibel)"; isChecked = true }
-        rbHevc = RadioButton(this).apply { this.text = "HEVC / H.265" }
-        codecGroup.addView(rbH264); codecGroup.addView(rbHevc)
+        val rbH264 = RadioButton(this).apply { id = View.generateViewId(); this.text = "H.264 (paling kompatibel)" }
+        rbHevc = RadioButton(this).apply { id = View.generateViewId(); this.text = "HEVC / H.265" }
+        codecGroup.addView(rbH264)
+        codecGroup.addView(rbHevc)
+        codecGroup.check(rbH264.id)
         root.addView(codecGroup)
 
         root.addView(text("Bitrate video (Mbps):"))
@@ -121,8 +144,15 @@ class MainActivity : ComponentActivity() {
         }
         root.addView(bitrateInput)
 
+        root.addView(text("Kualitas JPEG foto (1-100):"))
+        qualityInput = EditText(this).apply {
+            setText("100")
+            inputType = InputType.TYPE_CLASS_NUMBER
+        }
+        root.addView(qualityInput)
+
         convertBtn = Button(this).apply {
-            text = "Konversi"
+            this.text = "Konversi"
             isEnabled = false
             setOnClickListener { startConvert() }
         }
@@ -137,6 +167,59 @@ class MainActivity : ComponentActivity() {
 
     private fun setLog(s: String) = ui.post { log.text = s }
 
+    private fun updateCropVisibility() {
+        val show = rbFill.isChecked && hasPreview
+        cropView.visibility = if (show) View.VISIBLE else View.GONE
+        cropHint.visibility = if (show) View.VISIBLE else View.GONE
+    }
+
+    // ---------------- PRATINJAU UNTUK PILIH BAGIAN CROP ----------------
+
+    private fun loadPreview(uri: Uri, isVideo: Boolean) {
+        hasPreview = false
+        updateCropVisibility()
+        thread {
+            try {
+                val bmp = if (isVideo) videoFrame(uri) else photoPreview(uri)
+                ui.post {
+                    if (picked == uri) {
+                        cropView.setImage(bmp)
+                        hasPreview = true
+                        updateCropVisibility()
+                    }
+                }
+            } catch (e: Exception) {
+                setLog("Pratinjau gagal (crop akan di tengah): ${e.message}")
+            }
+        }
+    }
+
+    private fun photoPreview(uri: Uri): Bitmap =
+        ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, uri)) { dec, info, _ ->
+            dec.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            dec.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
+            var n = 1
+            val longSide = max(info.size.width, info.size.height)
+            while (longSide / (n * 2) >= 1200) n *= 2
+            if (n > 1) dec.setTargetSampleSize(n)
+        }
+
+    private fun videoFrame(uri: Uri): Bitmap {
+        val r = MediaMetadataRetriever()
+        try {
+            r.setDataSource(this, uri)
+            val f = r.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: throw IllegalStateException("frame video kosong")
+            val m = max(f.width, f.height)
+            return if (m > 1280) {
+                val s = 1280f / m
+                Bitmap.createScaledBitmap(f, (f.width * s).roundToInt(), (f.height * s).roundToInt(), true)
+            } else f
+        } finally {
+            r.release()
+        }
+    }
+
     private fun startConvert() {
         val uri = picked ?: return
         convertBtn.isEnabled = false
@@ -149,6 +232,8 @@ class MainActivity : ComponentActivity() {
     private fun convertPhoto(uri: Uri) {
         setLog("Memproses foto...")
         val fill = rbFill.isChecked
+        val fr = if (fill && hasPreview) cropView.cropRect() else null
+        val quality = (qualityInput.text.toString().toIntOrNull() ?: 100).coerceIn(1, 100)
         thread {
             try {
                 val src = ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, uri)) { dec, info, _ ->
@@ -159,13 +244,13 @@ class MainActivity : ComponentActivity() {
                     while (shortSide / (n * 2) >= OUT_H) n *= 2
                     if (n > 1) dec.setTargetSampleSize(n)
                 }
-                val out = render(src, fill)
+                val out = if (fill) renderFill(src, fr) else renderFit(src)
                 sharpen(out, SHARPEN_AMOUNT)
                 val name = "status_${System.currentTimeMillis()}.jpg"
                 val saved = saveStream(name, "image/jpeg", false) { os ->
-                    out.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, os)
+                    out.compress(Bitmap.CompressFormat.JPEG, quality, os)
                 }
-                setLog(if (saved) "Selesai: Pictures/CebongConverter/$name (${OUT_W}x$OUT_H, JPEG q$JPEG_QUALITY)"
+                setLog(if (saved) "Selesai: Pictures/CebongConverter/$name (${OUT_W}x$OUT_H, JPEG q$quality)"
                        else "Gagal menyimpan")
             } catch (e: Exception) {
                 setLog("Error foto: ${e.message}")
@@ -174,18 +259,41 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun render(src: Bitmap, fill: Boolean): Bitmap {
-        val sx = OUT_W.toFloat() / src.width
-        val sy = OUT_H.toFloat() / src.height
-        val s = if (fill) max(sx, sy) else min(sx, sy)
+    // Mode "isi penuh": ambil jendela 9:16 pada posisi pilihan pengguna, lalu skala ke 1080x1920.
+    private fun renderFill(src: Bitmap, fr: RectF?): Bitmap {
+        val t = OUT_W.toFloat() / OUT_H
+        val a = src.width.toFloat() / src.height
+        val cwp: Int
+        val chp: Int
+        if (a > t) {
+            chp = src.height
+            cwp = (src.height * t).roundToInt().coerceAtMost(src.width)
+        } else {
+            cwp = src.width
+            chp = (src.width / t).roundToInt().coerceAtMost(src.height)
+        }
+        val fx = fr?.left ?: ((1f - cwp.toFloat() / src.width) / 2f)
+        val fy = fr?.top ?: ((1f - chp.toFloat() / src.height) / 2f)
+        val x = (fx * src.width).roundToInt().coerceIn(0, src.width - cwp)
+        val y = (fy * src.height).roundToInt().coerceIn(0, src.height - chp)
+        val cropped = Bitmap.createBitmap(src, x, y, cwp, chp)
+        return finish(scaleHQ(cropped, OUT_W, OUT_H), 0f, 0f)
+    }
+
+    // Mode "muat semua": seluruh gambar masuk bingkai, sisa diisi hitam.
+    private fun renderFit(src: Bitmap): Bitmap {
+        val s = min(OUT_W.toFloat() / src.width, OUT_H.toFloat() / src.height)
         val tw = (src.width * s).roundToInt()
         val th = (src.height * s).roundToInt()
-        val scaled = scaleHQ(src, tw, th)
+        return finish(scaleHQ(src, tw, th), (OUT_W - tw) / 2f, (OUT_H - th) / 2f)
+    }
+
+    // Selalu menghasilkan bitmap baru yang mutable (dibutuhkan untuk sharpen).
+    private fun finish(scaled: Bitmap, left: Float, top: Float): Bitmap {
         val out = Bitmap.createBitmap(OUT_W, OUT_H, Bitmap.Config.ARGB_8888)
         val c = Canvas(out)
         c.drawColor(Color.BLACK)
-        val p = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
-        c.drawBitmap(scaled, (OUT_W - tw) / 2f, (OUT_H - th) / 2f, p)
+        c.drawBitmap(scaled, left, top, Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG))
         return out
     }
 
@@ -228,8 +336,8 @@ class MainActivity : ComponentActivity() {
         val mbps = bitrateInput.text.toString().toFloatOrNull() ?: 12f
         val bitrate = (mbps * 1_000_000).toInt()
         val hevc = rbHevc.isChecked
-        val layout = if (rbFill.isChecked) Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
-                     else Presentation.LAYOUT_SCALE_TO_FIT
+        val fill = rbFill.isChecked
+        val fr = if (fill && hasPreview) cropView.cropRect() else null
 
         val sb = VideoEncoderSettings.Builder()
             .setBitrate(bitrate)
@@ -247,10 +355,19 @@ class MainActivity : ComponentActivity() {
             )
         }
 
-        val effects = listOf<Effect>(
-            FrameDropEffect.createDefaultFrameDropEffect(OUT_FPS),
-            Presentation.createForWidthAndHeight(OUT_W, OUT_H, layout)
-        )
+        val effects = mutableListOf<Effect>(FrameDropEffect.createDefaultFrameDropEffect(OUT_FPS))
+        if (fill && fr != null) {
+            // Crop dalam koordinat NDC (-1..1): left, right, bottom, top.
+            if (fr.width() < 0.9999f || fr.height() < 0.9999f) {
+                effects.add(Crop(fr.left * 2f - 1f, fr.right * 2f - 1f, 1f - fr.bottom * 2f, 1f - fr.top * 2f))
+            }
+            effects.add(Presentation.createForWidthAndHeight(OUT_W, OUT_H, Presentation.LAYOUT_SCALE_TO_FIT))
+        } else {
+            val layout = if (fill) Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
+                         else Presentation.LAYOUT_SCALE_TO_FIT
+            effects.add(Presentation.createForWidthAndHeight(OUT_W, OUT_H, layout))
+        }
+
         val edited = EditedMediaItem.Builder(MediaItem.fromUri(uri))
             .setEffects(Effects(emptyList(), effects))
             .build()
